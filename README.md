@@ -25,7 +25,8 @@ cache, never fetch.
 | `dpc_last_success_timestamp_seconds` | Unix time of the last successful refresh |
 
 `scope="center"` is the value at your cell; `scope="area"` is the maximum
-within the configured radius (an approaching cell).
+within the configured radius (an approaching cell). Clear sky reads 0; `NaN`
+means DPC has no data there.
 
 A failed refresh is retried every minute. Once the sample is more than 30
 minutes old, the `scope` metrics disappear instead of reporting old weather, so

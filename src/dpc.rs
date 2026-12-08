@@ -14,6 +14,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const NODATA: f32 = -9000.0; // DPC uses -9999; anything this low is missing.
 
+/// Marks cells the radar covers but sees nothing in. Only VMI and ETM use it, the
+/// other products report 0 there. DPC doesn't document it.
+const NO_ECHO: f32 = -9998.0;
+
 static FROM_PROJ: LazyLock<proj4rs::Proj> = LazyLock::new(|| {
     proj4rs::Proj::from_proj_string("+proj=longlat +datum=WGS84 +no_defs").unwrap()
 });
@@ -61,29 +65,37 @@ impl Region {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct DpcGrid {
-    grid: Vec<f32>,
+/// A product's values around a location. NaN means DPC has no data there.
+#[derive(Debug, Clone, Copy)]
+pub struct DpcSample {
+    /// Value at the location.
+    pub center: f32,
+    /// Maximum within the radius.
+    pub area: f32,
 }
 
-impl DpcGrid {
-    pub fn center(&self) -> f32 {
-        self.grid[self.grid.len() / 2]
-    }
+impl DpcSample {
+    /// Samples every `step` meters within `radius` meters of the location.
+    /// `raw_at` reads the raster at an offset from it, in meters.
+    fn new(step: f64, radius: f64, raw_at: impl Fn(f64, f64) -> Option<f32>) -> Self {
+        let value_at = |x, y| match raw_at(x, y) {
+            Some(NO_ECHO) => 0.0,
+            Some(v) if v > NODATA => v,
+            _ => f32::NAN,
+        };
 
-    pub fn max(&self) -> f32 {
-        self.grid
-            .iter()
-            .copied()
-            .filter(|v| !v.is_nan())
-            .fold(f32::NAN, f32::max)
-    }
-}
+        let cells = (radius / step) as i32;
+        let offsets = || (-cells..=cells).map(|i| f64::from(i) * step);
+        let area = offsets()
+            .flat_map(|y| offsets().map(move |x| (x, y)))
+            .filter(|(x, y)| x.hypot(*y) <= radius)
+            .map(|(x, y)| value_at(x, y))
+            .fold(f32::NAN, f32::max);
 
-#[cfg(test)]
-impl From<Vec<f32>> for DpcGrid {
-    fn from(grid: Vec<f32>) -> Self {
-        Self { grid }
+        Self {
+            center: value_at(0.0, 0.0),
+            area,
+        }
     }
 }
 
@@ -126,18 +138,18 @@ impl DpcClient {
         &self,
         product: DpcProduct,
         region: Region,
-    ) -> Result<(DateTime<Utc>, DpcGrid)> {
+    ) -> Result<(DateTime<Utc>, DpcSample)> {
         let time = self.latest_time(product).await?;
         let bytes = self.download(product, time).await?;
 
         // `geotiff` can panic on malformed files. On the blocking pool that
         // surfaces as an error instead of taking down the refresh loop.
-        let grid = tokio::task::spawn_blocking(move || Self::decode(bytes, region)).await??;
+        let sample = tokio::task::spawn_blocking(move || Self::decode(bytes, region)).await??;
 
-        Ok((time, grid))
+        Ok((time, sample))
     }
 
-    fn decode(bytes: Bytes, region: Region) -> Result<DpcGrid> {
+    fn decode(bytes: Bytes, region: Region) -> Result<DpcSample> {
         let grid = GeoTiff::read(Cursor::new(bytes))?;
 
         // All DPC products share one grid geometry; derive the cell size from
@@ -148,12 +160,9 @@ impl DpcClient {
         grid.get_value_at::<f32>(&region.center, 0)
             .context("location is outside DPC radar coverage")?;
 
-        Ok(Self::crop(
-            &grid,
-            step,
-            region.radius_km.ceil() as usize,
-            region.center,
-        ))
+        Ok(DpcSample::new(step, region.radius_km * 1000.0, |x, y| {
+            grid.get_value_at(&(region.center + geo::coord! { x: x, y: y }), 0)
+        }))
     }
 
     async fn latest_time(&self, product: DpcProduct) -> Result<DateTime<Utc>> {
@@ -214,32 +223,6 @@ impl DpcClient {
 
         Ok(bytes)
     }
-
-    fn crop(g: &GeoTiff, step: f64, radius: usize, center: geo::Coord<f64>) -> DpcGrid {
-        let value_at = |g: &GeoTiff, coord: geo::Coord<f64>| match g.get_value_at::<f32>(&coord, 0)
-        {
-            Some(v) if v > NODATA => v,
-            _ => f32::NAN,
-        };
-
-        let cell_coord =
-            |center: geo::Coord<f64>, step: f64, half_cells: usize, r: usize, c: usize| {
-                geo::Coord {
-                    x: center.x + (c as f64 - half_cells as f64) * step,
-                    y: center.y + (half_cells as f64 - r as f64) * step,
-                }
-            };
-
-        let n = 2 * radius + 1;
-        let mut grid = Vec::with_capacity(n * n);
-        for r in 0..n {
-            for c in 0..n {
-                grid.push(value_at(g, cell_coord(center, step, radius, r, c)));
-            }
-        }
-
-        DpcGrid { grid }
-    }
 }
 
 #[cfg(test)]
@@ -270,5 +253,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn area_is_a_circle() {
+        let farthest = |radius| DpcSample::new(1000.0, radius, |x, y| Some(x.hypot(y) as f32)).area;
+
+        assert_eq!(farthest(20_000.0), 20_000.0);
+        assert_eq!(farthest(1_500.0), 1000_f64.hypot(1000.0) as f32);
+        assert_eq!(farthest(500.0), 0.0);
+    }
+
+    #[test]
+    fn tells_clear_sky_from_missing_data() {
+        let clear = DpcSample::new(1000.0, 2000.0, |_, _| Some(-9998.0));
+        assert_eq!((clear.center, clear.area), (0.0, 0.0));
+
+        for raw in [Some(-9999.0), None] {
+            let missing = DpcSample::new(1000.0, 2000.0, |_, _| raw);
+            assert!(missing.center.is_nan() && missing.area.is_nan());
+        }
+    }
+
+    #[test]
+    fn area_ignores_missing_cells() {
+        let sample = DpcSample::new(1000.0, 2000.0, |x, _| {
+            Some(if x > 0.0 { 35.0 } else { -9999.0 })
+        });
+
+        assert!(sample.center.is_nan());
+        assert_eq!(sample.area, 35.0);
     }
 }
