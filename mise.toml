@@ -1,0 +1,6 @@
+[tools]
+rust = "latest"
+typos = "latest"
+
+"cargo:cargo-machete" = "latest"
+"cargo:cargo-nextest" = "latest"
