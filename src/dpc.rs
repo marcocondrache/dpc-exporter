@@ -1,11 +1,17 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
+use axum::body::Bytes;
 use chrono::{DateTime, TimeZone, Utc};
+use geo::Contains;
 use geotiff::GeoTiff;
 use serde::Deserialize;
-use std::{io::Cursor, sync::LazyLock};
+use std::{io::Cursor, sync::LazyLock, time::Duration};
+
+use crate::types::{Latitude, Longitude, RadiusKm};
 
 const API: &str = "https://radar-api.protezionecivile.it";
 const ORIGIN: &str = "https://radar.protezionecivile.it";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const NODATA: f32 = -9000.0; // DPC uses -9999; anything this low is missing.
 
 static FROM_PROJ: LazyLock<proj4rs::Proj> = LazyLock::new(|| {
@@ -19,10 +25,40 @@ static TO_PROJ: LazyLock<proj4rs::Proj> = LazyLock::new(|| {
     .unwrap()
 });
 
+/// Extent of the grid shared by all DPC products, in `TO_PROJ` meters.
+static GRID_EXTENT: LazyLock<geo::Rect<f64>> = LazyLock::new(|| {
+    geo::Rect::new(
+        geo::coord! { x: -600_000.0, y: -750_000.0 },
+        geo::coord! { x: 600_000.0, y: 650_000.0 },
+    )
+});
+
+/// Area to monitor, centered on a point of the DPC grid.
 #[derive(Debug, Clone, Copy)]
 pub struct Region {
-    pub center: geo::Point<f64>,
-    pub radius_km: f64,
+    center: geo::Coord<f64>,
+    radius_km: f64,
+}
+
+impl Region {
+    pub fn new(lat: Latitude, lon: Longitude, radius_km: RadiusKm) -> Result<Self> {
+        let mut point = (lon.to_radians(), lat.to_radians(), 0.0);
+        proj4rs::transform::transform(&FROM_PROJ, &TO_PROJ, &mut point)
+            .context("projecting the location onto the DPC grid")?;
+
+        let center = geo::coord! { x: point.0, y: point.1 };
+        ensure!(
+            GRID_EXTENT.contains(&center),
+            "location {}, {} is outside the DPC radar grid",
+            *lat,
+            *lon
+        );
+
+        Ok(Self {
+            center,
+            radius_km: *radius_km,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -41,6 +77,13 @@ impl DpcGrid {
             .copied()
             .filter(|v| !v.is_nan())
             .fold(f32::NAN, f32::max)
+    }
+}
+
+#[cfg(test)]
+impl From<Vec<f32>> for DpcGrid {
+    fn from(grid: Vec<f32>) -> Self {
+        Self { grid }
     }
 }
 
@@ -72,15 +115,11 @@ pub struct DpcClient {
 impl DpcClient {
     pub fn new() -> Result<Self> {
         Ok(Self {
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .connect_timeout(CONNECT_TIMEOUT)
+                .timeout(REQUEST_TIMEOUT)
+                .build()?,
         })
-    }
-
-    pub async fn fetch_latest(&self, product: DpcProduct) -> Result<(DateTime<Utc>, GeoTiff)> {
-        let time = self.latest_time(product).await?;
-        let grid = self.grid(product, time).await?;
-
-        Ok((time, grid))
     }
 
     pub async fn fetch_latest_at(
@@ -88,31 +127,32 @@ impl DpcClient {
         product: DpcProduct,
         region: Region,
     ) -> Result<(DateTime<Utc>, DpcGrid)> {
-        let (time, grid) = self.fetch_latest(product).await?;
-        let mut center = (
-            region.center.x().to_radians(),
-            region.center.y().to_radians(),
-            0.0,
-        );
+        let time = self.latest_time(product).await?;
+        let bytes = self.download(product, time).await?;
 
-        proj4rs::transform::transform(&FROM_PROJ, &TO_PROJ, &mut center)?;
+        // `geotiff` can panic on malformed files. On the blocking pool that
+        // surfaces as an error instead of taking down the refresh loop.
+        let grid = tokio::task::spawn_blocking(move || Self::decode(bytes, region)).await??;
 
-        let center = geo::Coord {
-            x: center.0,
-            y: center.1,
-        };
+        Ok((time, grid))
+    }
+
+    fn decode(bytes: Bytes, region: Region) -> Result<DpcGrid> {
+        let grid = GeoTiff::read(Cursor::new(bytes))?;
 
         // All DPC products share one grid geometry; derive the cell size from
         // the model extent (1 km for DPC).
         let ext = grid.model_extent();
         let step = ext.width() / grid.raster_width as f64;
 
-        grid.get_value_at::<f32>(&center, 0)
+        grid.get_value_at::<f32>(&region.center, 0)
             .context("location is outside DPC radar coverage")?;
 
-        Ok((
-            time,
-            Self::crop(&grid, step, region.radius_km.ceil() as usize, center),
+        Ok(Self::crop(
+            &grid,
+            step,
+            region.radius_km.ceil() as usize,
+            region.center,
         ))
     }
 
@@ -146,7 +186,7 @@ impl DpcClient {
             .context("No product available")
     }
 
-    async fn grid(&self, product: DpcProduct, time: DateTime<Utc>) -> Result<GeoTiff> {
+    async fn download(&self, product: DpcProduct, time: DateTime<Utc>) -> Result<Bytes> {
         #[derive(Deserialize)]
         struct Download {
             url: String,
@@ -172,9 +212,7 @@ impl DpcClient {
             .bytes()
             .await?;
 
-        tokio::task::spawn_blocking(|| GeoTiff::read(Cursor::new(bytes)))
-            .await?
-            .map_err(Into::into)
+        Ok(bytes)
     }
 
     fn crop(g: &GeoTiff, step: f64, radius: usize, center: geo::Coord<f64>) -> DpcGrid {
@@ -201,5 +239,36 @@ impl DpcClient {
         }
 
         DpcGrid { grid }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn region(lat: f64, lon: f64) -> Result<Region> {
+        Region::new(
+            Latitude::try_new(lat)?,
+            Longitude::try_new(lon)?,
+            RadiusKm::try_new(20.0)?,
+        )
+    }
+
+    #[test]
+    fn accepts_locations_in_italy() {
+        for (lat, lon) in [(45.46, 9.19), (41.9, 12.5), (35.5, 12.6), (46.5, 11.35)] {
+            assert!(region(lat, lon).is_ok(), "{lat}, {lon}");
+        }
+    }
+
+    #[test]
+    fn rejects_locations_off_the_grid() {
+        for lat in -90..=90 {
+            for lon in -180..=180 {
+                if !(34..=49).contains(&lat) || !(3..=22).contains(&lon) {
+                    assert!(region(lat.into(), lon.into()).is_err(), "{lat}, {lon}");
+                }
+            }
+        }
     }
 }

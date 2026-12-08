@@ -10,7 +10,8 @@ Hail field, and consumers handle thresholds and alerting.
 
 ## ✦ Metrics
 
-Refreshed every 5 minutes (DPC's cadence); scrapes read a cache, never fetch.
+Refreshed in the background every 5 minutes (DPC's cadence); scrapes read a
+cache, never fetch.
 
 | Metric | Meaning |
 | --- | --- |
@@ -20,9 +21,16 @@ Refreshed every 5 minutes (DPC's cadence); scrapes read a cache, never fetch.
 | `dpc_rain_intensity_mmh{scope}` | DPC SRI, surface rainfall intensity |
 | `dpc_echo_top_meters{scope}` | DPC ETM, echo top height |
 | `dpc_frame_timestamp_seconds` | Unix time of the sample (staleness) |
+| `dpc_up` | 1 if the last refresh from DPC succeeded, else 0 |
+| `dpc_last_success_timestamp_seconds` | Unix time of the last successful refresh |
 
 `scope="center"` is the value at your cell; `scope="area"` is the maximum
 within the configured radius (an approaching cell).
+
+A failed refresh is retried every minute. Once the sample is more than 30
+minutes old, the `scope` metrics disappear instead of reporting old weather, so
+pair a hail alert with one on missing data:
+`dpc_up == 0 or absent(dpc_hail_probability)`.
 
 ## ✦ Run
 

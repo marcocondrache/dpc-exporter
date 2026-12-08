@@ -1,14 +1,16 @@
 use std::{
+    convert::Infallible,
     sync::{Mutex, MutexGuard},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use chrono::{DateTime, Utc};
 
 use crate::dpc::{DpcClient, DpcGrid, DpcProduct, Region};
 
-/// DPC publishes a new sample every 5 minutes; skip refetching within that window.
-const SAMPLE_PERIOD: Duration = Duration::from_secs(300);
+/// DPC publishes a new sample every 5 minutes.
+const REFRESH_PERIOD: Duration = Duration::from_secs(300);
+const RETRY_PERIOD: Duration = Duration::from_secs(60);
 
 pub struct ExporterFrame {
     pub time: DateTime<Utc>,
@@ -19,10 +21,18 @@ pub struct ExporterFrame {
     pub etm: DpcGrid,
 }
 
+#[derive(Default)]
+pub struct ExporterStatus {
+    /// Whether the last refresh succeeded.
+    pub up: bool,
+    /// The last frame fetched, and when.
+    pub last: Option<(DateTime<Utc>, ExporterFrame)>,
+}
+
 pub struct Exporter {
     dpc: DpcClient,
     region: Region,
-    frame: Mutex<Option<(Instant, ExporterFrame)>>,
+    status: Mutex<ExporterStatus>,
 }
 
 impl Exporter {
@@ -30,30 +40,34 @@ impl Exporter {
         Self {
             dpc,
             region,
-            frame: Mutex::new(None),
+            status: Mutex::default(),
         }
     }
 
-    pub fn frame(&self) -> MutexGuard<'_, Option<(Instant, ExporterFrame)>> {
-        self.frame.lock().unwrap()
+    pub fn status(&self) -> MutexGuard<'_, ExporterStatus> {
+        self.status.lock().unwrap()
     }
 
-    pub async fn refresh(&self) {
-        {
-            let frame = self.frame.lock().unwrap();
-            if let Some((fetched_at, _)) = frame.as_ref()
-                && fetched_at.elapsed() < SAMPLE_PERIOD
-            {
-                return;
-            }
-        }
+    /// Keeps the status up to date with DPC.
+    pub async fn run(&self) -> Infallible {
+        loop {
+            let delay = match self.fetch().await {
+                Ok(frame) => {
+                    tracing::info!(time = %frame.time, "refreshed DPC frame");
+                    *self.status() = ExporterStatus {
+                        up: true,
+                        last: Some((Utc::now(), frame)),
+                    };
+                    REFRESH_PERIOD
+                }
+                Err(e) => {
+                    tracing::warn!(error = format!("{e:#}"), "fetching DPC frame");
+                    self.status().up = false;
+                    RETRY_PERIOD
+                }
+            };
 
-        match self.fetch().await {
-            Ok(frame) => {
-                tracing::info!(time = %frame.time, "refreshed DPC frame");
-                *self.frame.lock().unwrap() = Some((Instant::now(), frame));
-            }
-            Err(e) => tracing::warn!(error = %e, "fetching DPC frame"),
+            tokio::time::sleep(delay).await;
         }
     }
 

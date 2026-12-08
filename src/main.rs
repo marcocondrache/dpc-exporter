@@ -40,14 +40,16 @@ struct Args {
 async fn main() -> anyhow::Result<()> {
     let args = Args::try_parse()?;
     let _telemetry = telemetry::Telemetry::init(&args.log)?;
-    let region = Region {
-        center: geo::Point::new(*args.lon, *args.lat),
-        radius_km: *args.radius_km,
-    };
+    let region = Region::new(args.lat, args.lon, args.radius_km)?;
 
     let dpc = DpcClient::new()?;
     let exporter = Arc::new(exporter::Exporter::new(dpc, region));
-    let state = app::AppState { exporter };
+    let state = app::AppState {
+        exporter: Arc::clone(&exporter),
+    };
 
-    server::serve(app::router(state), args.bind).await
+    tokio::select! {
+        result = server::serve(app::router(state), args.bind) => result,
+        never = exporter.run() => match never {},
+    }
 }
