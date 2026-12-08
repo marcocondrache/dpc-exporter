@@ -17,6 +17,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::{
     app::AppState,
+    dpc::DpcSample,
     exporter::{ExporterFrame, ExporterStatus},
 };
 
@@ -73,36 +74,31 @@ fn render_frame(s: &mut String, frame: &ExporterFrame) {
         s,
         "dpc_hail_probability",
         "Probability of hail (0-1), DPC POH.",
-        frame.poh.center(),
-        frame.poh.max(),
+        frame.poh,
     );
     gauge(
         s,
         "dpc_reflectivity_dbz",
         "Column-maximum reflectivity (dBZ), DPC VMI.",
-        frame.vmi.center(),
-        frame.vmi.max(),
+        frame.vmi,
     );
     gauge(
         s,
         "dpc_vil_kgm2",
         "Vertically integrated liquid (kg/m^2), DPC VIL.",
-        frame.vil.center(),
-        frame.vil.max(),
+        frame.vil,
     );
     gauge(
         s,
         "dpc_rain_intensity_mmh",
         "Surface rainfall intensity (mm/h), DPC SRI.",
-        frame.sri.center(),
-        frame.sri.max(),
+        frame.sri,
     );
     gauge(
         s,
         "dpc_echo_top_meters",
         "Echo top height (m), DPC ETM.",
-        frame.etm.center(),
-        frame.etm.max(),
+        frame.etm,
     );
 }
 
@@ -112,20 +108,22 @@ fn metric(s: &mut String, name: &str, help: &str, value: i64) {
     let _ = writeln!(s, "{name} {value}");
 }
 
-fn gauge(s: &mut String, name: &str, help: &str, center: f32, area: f32) {
+fn gauge(s: &mut String, name: &str, help: &str, sample: DpcSample) {
     let _ = writeln!(s, "# HELP {name} {help}");
     let _ = writeln!(s, "# TYPE {name} gauge");
-    let _ = writeln!(s, "{name}{{scope=\"center\"}} {center}");
-    let _ = writeln!(s, "{name}{{scope=\"area\"}} {area}");
+    let _ = writeln!(s, "{name}{{scope=\"center\"}} {}", sample.center);
+    let _ = writeln!(s, "{name}{{scope=\"area\"}} {}", sample.area);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dpc::DpcGrid;
 
     fn status(up: bool, time: DateTime<Utc>) -> ExporterStatus {
-        let grid = DpcGrid::from(vec![0.5]);
+        let sample = DpcSample {
+            center: 0.5,
+            area: 0.5,
+        };
 
         ExporterStatus {
             up,
@@ -133,11 +131,11 @@ mod tests {
                 time,
                 ExporterFrame {
                     time,
-                    poh: grid.clone(),
-                    vmi: grid.clone(),
-                    vil: grid.clone(),
-                    sri: grid.clone(),
-                    etm: grid,
+                    poh: sample,
+                    vmi: sample,
+                    vil: sample,
+                    sri: sample,
+                    etm: sample,
                 },
             )),
         }

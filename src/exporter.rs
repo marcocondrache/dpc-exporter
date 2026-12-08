@@ -6,7 +6,7 @@ use std::{
 
 use chrono::{DateTime, Utc};
 
-use crate::dpc::{DpcClient, DpcGrid, DpcProduct, Region};
+use crate::dpc::{DpcClient, DpcProduct, DpcSample, Region};
 
 /// DPC publishes a new sample every 5 minutes.
 const REFRESH_PERIOD: Duration = Duration::from_secs(300);
@@ -14,11 +14,11 @@ const RETRY_PERIOD: Duration = Duration::from_secs(60);
 
 pub struct ExporterFrame {
     pub time: DateTime<Utc>,
-    pub poh: DpcGrid,
-    pub vmi: DpcGrid,
-    pub vil: DpcGrid,
-    pub sri: DpcGrid,
-    pub etm: DpcGrid,
+    pub poh: DpcSample,
+    pub vmi: DpcSample,
+    pub vil: DpcSample,
+    pub sri: DpcSample,
+    pub etm: DpcSample,
 }
 
 #[derive(Default)]
